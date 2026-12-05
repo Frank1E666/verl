@@ -32,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4bb013bceb8cbcdf08f6f93b3464f5d271becc5c
+          ref: c90bac6faf22f1b514c05cf258a317d7d0de31fe
           fetch-depth: 2
       - uses: astral-sh/setup-uv@v6
         with:
@@ -44,7 +44,7 @@ jobs:
           uv venv --python 3.12
           uv --no-config pip install 'torch==${{ matrix.torch }}' --index-url https://download.pytorch.org/whl/cpu
           printf 'torch==%s+cpu\n' '${{ matrix.torch }}' > "$RUNNER_TEMP/torch-constraint.txt"
-          uv --no-config pip install --constraint "$RUNNER_TEMP/torch-constraint.txt" 'numpy==${{ matrix.numpy }}' 'tensordict==0.14.3' 'ray==2.49.2' 'transformers==5.18.0' hydra-core codetiming orjson nvtx pytest pre-commit 'ruff==0.12.2'
+          uv --no-config pip install --constraint "$RUNNER_TEMP/torch-constraint.txt" 'numpy==${{ matrix.numpy }}' 'tensordict==0.14.3' 'ray==2.49.2' 'transformers==5.18.0' datasets pillow hydra-core codetiming orjson nvtx pytest pre-commit 'ruff==0.12.2'
           .venv/bin/python -c 'import numpy, torch; assert numpy.__version__ == "${{ matrix.numpy }}", numpy.__version__; assert torch.__version__ == "${{ matrix.torch }}+cpu", torch.__version__'
           mkdir -p evidence
           uv pip freeze > evidence/environment.txt
@@ -70,7 +70,6 @@ jobs:
           set -o pipefail
           .venv/bin/python -m pytest -q tests/workers/test_engine_postprocess_on_cpu.py tests/workers/test_engine_detach_tree_on_cpu.py tests/test_protocol_v2_on_cpu.py tests/utils/test_seqlen_balancing.py -k 'not distributed_params' --junitxml=evidence/tests.xml 2>&1 | tee evidence/tests.log
       - name: Measure paired baseline and candidate latency
-        if: hashFiles('scripts/benchmark_engine_postprocess.py') != ''
         run: |
           for repetition in 1 2 3; do
             .venv/bin/python -m scripts.benchmark_engine_postprocess --rounds 7 --output-dir "evidence/benchmark-$repetition"
