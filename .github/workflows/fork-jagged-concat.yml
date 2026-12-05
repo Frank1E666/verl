@@ -1,0 +1,64 @@
+name: Fork jagged concat validation
+
+on:
+  push:
+    branches: [ci/jagged-concat-validation]
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    if: github.repository == 'Frank1E666/verl'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        torch: ['2.9.0', '2.13.0']
+    env:
+      VERL_USE_EXTERNAL_PLUGINS: none
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bba38ed99f836c8b4b5e03851512203abb6c16af
+          fetch-depth: 2
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - name: Install isolated CPU dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install 'torch==${{ matrix.torch }}' --index-url https://download.pytorch.org/whl/cpu
+          uv pip install 'tensordict==0.10.0' 'ray==2.49.2' 'transformers==4.57.1' hydra-core codetiming orjson nvtx pytest pre-commit 'ruff==0.12.2'
+          mkdir -p evidence
+          uv pip freeze > evidence/environment.txt
+          git rev-parse HEAD > evidence/candidate-sha.txt
+      - name: Verify jagged concatenation and collection contracts
+        run: |
+          .venv/bin/python -m pytest -q tests/utils/test_concat_nested_tensors_on_cpu.py tests/test_protocol_on_cpu.py tests/test_protocol_v2_on_cpu.py --junitxml=evidence/tests.xml 2>&1 | tee evidence/tests.log
+      - name: Measure paired baseline and candidate latency
+        run: |
+          for repetition in 1 2 3; do
+            .venv/bin/python -m scripts.benchmark_jagged_concat --output-dir "evidence/benchmark-$repetition"
+          done
+      - name: Run upstream pre-commit checks
+        if: matrix.torch == '2.13.0'
+        run: |
+          source .venv/bin/activate
+          pre-commit install
+          pre-commit run --all-files --show-diff-on-failure --color=never > "$RUNNER_TEMP/pre-commit.log" 2>&1 || { cat "$RUNNER_TEMP/pre-commit.log"; cp "$RUNNER_TEMP/pre-commit.log" evidence/; exit 1; }
+          cat "$RUNNER_TEMP/pre-commit.log"
+          cp "$RUNNER_TEMP/pre-commit.log" evidence/
+          git diff --exit-code
+      - name: Upload raw timings, tests, and environment
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jagged-concat-torch-${{ matrix.torch }}
+          path: evidence/
+          retention-days: 30
