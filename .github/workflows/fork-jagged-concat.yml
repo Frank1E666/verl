@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d1bc91f6d6b726fbb722ed04b4775af8b176cf6c
+          ref: e9f1847d089058b10441e89b55ce07a5125f1460
           fetch-depth: 2
       - uses: astral-sh/setup-uv@v6
         with:
@@ -44,12 +44,12 @@ jobs:
           mkdir -p evidence
           uv pip freeze > evidence/environment.txt
           git rev-parse HEAD > evidence/candidate-sha.txt
-      - name: Verify existing protocol tests on unchanged upstream implementation
+      - name: Verify behavior tests on unchanged upstream implementation
         run: |
           set -o pipefail
           trap 'git restore --source=HEAD verl/utils/tensor/tensordict_utils.py' EXIT
           git show acaee214fc1a9af4802718effb02e6995a30dfab:verl/utils/tensor/tensordict_utils.py > verl/utils/tensor/tensordict_utils.py
-          .venv/bin/python -m pytest -q tests/test_protocol_on_cpu.py tests/test_protocol_v2_on_cpu.py --junitxml=evidence/baseline-tests.xml 2>&1 | tee evidence/baseline-tests.log
+          .venv/bin/python -m pytest -q tests/utils/test_concat_nested_tensors_on_cpu.py tests/test_protocol_on_cpu.py tests/test_protocol_v2_on_cpu.py -k 'not test_packed_cpu_concat_does_not_materialize_row_views' --junitxml=evidence/baseline-tests.xml 2>&1 | tee evidence/baseline-tests.log
       - name: Verify jagged concatenation and collection contracts
         run: |
           set -o pipefail
