@@ -32,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 6e58948db8747a4255464a61af364b35bef298a7
+          ref: de03314afbb03d87e5019da540d1dc9b53921d38
           fetch-depth: 2
       - uses: astral-sh/setup-uv@v6
         with:
@@ -42,9 +42,10 @@ jobs:
         run: |
           git fetch --depth=1 origin acaee214fc1a9af4802718effb02e6995a30dfab
           uv venv --python 3.12
-          uv pip install 'torch==${{ matrix.torch }}' --index-url https://download.pytorch.org/whl/cpu
+          uv --no-config pip install 'torch==${{ matrix.torch }}' --index-url https://download.pytorch.org/whl/cpu
           printf 'torch==%s+cpu\n' '${{ matrix.torch }}' > "$RUNNER_TEMP/torch-constraint.txt"
-          uv pip install --constraint "$RUNNER_TEMP/torch-constraint.txt" 'numpy==${{ matrix.numpy }}' 'tensordict==0.14.3' 'ray==2.49.2' 'transformers==4.57.1' hydra-core codetiming orjson nvtx pytest pre-commit 'ruff==0.12.2'
+          uv --no-config pip install --constraint "$RUNNER_TEMP/torch-constraint.txt" 'numpy==${{ matrix.numpy }}' 'tensordict==0.14.3' 'ray==2.49.2' 'transformers==5.18.0' hydra-core codetiming orjson nvtx pytest pre-commit 'ruff==0.12.2'
+          .venv/bin/python -c 'import numpy, torch; assert numpy.__version__ == "${{ matrix.numpy }}", numpy.__version__; assert torch.__version__ == "${{ matrix.torch }}+cpu", torch.__version__'
           mkdir -p evidence
           uv pip freeze > evidence/environment.txt
           git rev-parse HEAD > evidence/candidate-sha.txt
@@ -71,7 +72,7 @@ jobs:
       - name: Measure paired baseline and candidate latency
         run: |
           for repetition in 1 2 3; do
-            .venv/bin/python -m scripts.benchmark_bootstrap_metrics --output-dir "evidence/benchmark-$repetition"
+            .venv/bin/python -m scripts.benchmark_bootstrap_metrics --rounds 7 --output-dir "evidence/benchmark-$repetition"
           done
       - name: Upload raw timings, tests, and environment
         if: always()
