@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   cpu:
     if: github.repository == 'Frank1E666/verl'
@@ -24,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: bba38ed99f836c8b4b5e03851512203abb6c16af
+          ref: f0bc3706b81e6753f7c89b12aef3db54bd6325b1
           fetch-depth: 2
       - uses: astral-sh/setup-uv@v6
         with:
@@ -32,14 +36,23 @@ jobs:
           enable-cache: false
       - name: Install isolated CPU dependencies
         run: |
+          git fetch --depth=1 origin acaee214fc1a9af4802718effb02e6995a30dfab
           uv venv --python 3.12
           uv pip install 'torch==${{ matrix.torch }}' --index-url https://download.pytorch.org/whl/cpu
-          uv pip install 'tensordict==0.10.0' 'ray==2.49.2' 'transformers==4.57.1' hydra-core codetiming orjson nvtx pytest pre-commit 'ruff==0.12.2'
+          printf 'torch==%s+cpu\n' '${{ matrix.torch }}' > "$RUNNER_TEMP/torch-constraint.txt"
+          uv pip install --constraint "$RUNNER_TEMP/torch-constraint.txt" 'tensordict==0.14.3' 'ray==2.49.2' 'transformers==4.57.1' hydra-core codetiming orjson nvtx pytest pre-commit 'ruff==0.12.2'
           mkdir -p evidence
           uv pip freeze > evidence/environment.txt
           git rev-parse HEAD > evidence/candidate-sha.txt
+      - name: Verify existing protocol tests on unchanged upstream implementation
+        run: |
+          set -o pipefail
+          trap 'git restore --source=HEAD verl/utils/tensor/tensordict_utils.py' EXIT
+          git show acaee214fc1a9af4802718effb02e6995a30dfab:verl/utils/tensor/tensordict_utils.py > verl/utils/tensor/tensordict_utils.py
+          .venv/bin/python -m pytest -q tests/test_protocol_on_cpu.py tests/test_protocol_v2_on_cpu.py --junitxml=evidence/baseline-tests.xml 2>&1 | tee evidence/baseline-tests.log
       - name: Verify jagged concatenation and collection contracts
         run: |
+          set -o pipefail
           .venv/bin/python -m pytest -q tests/utils/test_concat_nested_tensors_on_cpu.py tests/test_protocol_on_cpu.py tests/test_protocol_v2_on_cpu.py --junitxml=evidence/tests.xml 2>&1 | tee evidence/tests.log
       - name: Measure paired baseline and candidate latency
         run: |
