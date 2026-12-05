@@ -1,0 +1,82 @@
+name: Fork bootstrap metrics validation
+
+on:
+  push:
+    branches: [ci/bootstrap-extrema-validation]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cpu:
+    if: github.repository == 'Frank1E666/verl'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - torch: '2.9.0'
+            numpy: '2.0.2'
+          - torch: '2.13.0'
+            numpy: '2.5.5'
+    env:
+      VERL_USE_EXTERNAL_PLUGINS: none
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 40c5d4c28cfd73403fede67ceb7121eb49e92382
+          fetch-depth: 2
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - name: Install isolated CPU dependencies
+        run: |
+          git fetch --depth=1 origin acaee214fc1a9af4802718effb02e6995a30dfab
+          uv venv --python 3.12
+          uv pip install 'torch==${{ matrix.torch }}' --index-url https://download.pytorch.org/whl/cpu
+          printf 'torch==%s+cpu\n' '${{ matrix.torch }}' > "$RUNNER_TEMP/torch-constraint.txt"
+          uv pip install --constraint "$RUNNER_TEMP/torch-constraint.txt" 'numpy==${{ matrix.numpy }}' 'tensordict==0.14.3' 'ray==2.49.2' 'transformers==4.57.1' hydra-core codetiming orjson nvtx pytest pre-commit 'ruff==0.12.2'
+          mkdir -p evidence
+          uv pip freeze > evidence/environment.txt
+          git rev-parse HEAD > evidence/candidate-sha.txt
+          lscpu > evidence/cpu.txt
+      - name: Run upstream pre-commit checks
+        if: matrix.torch == '2.13.0'
+        run: |
+          source .venv/bin/activate
+          pre-commit install
+          pre-commit run --all-files --show-diff-on-failure --color=never > "$RUNNER_TEMP/pre-commit.log" 2>&1 || { cat "$RUNNER_TEMP/pre-commit.log"; cp "$RUNNER_TEMP/pre-commit.log" evidence/; exit 1; }
+          cat "$RUNNER_TEMP/pre-commit.log"
+          cp "$RUNNER_TEMP/pre-commit.log" evidence/
+          git diff --exit-code
+      - name: Verify behavioral tests against unchanged upstream implementation
+        run: |
+          set -o pipefail
+          trap 'git restore --source=HEAD verl/trainer/ppo/metric_utils.py' EXIT
+          git show acaee214fc1a9af4802718effb02e6995a30dfab:verl/trainer/ppo/metric_utils.py > verl/trainer/ppo/metric_utils.py
+          .venv/bin/python -m pytest -q tests/trainer/ppo/test_bootstrap_metric_on_cpu.py tests/trainer/ppo/test_metric_utils_on_cpu.py --junitxml=evidence/baseline-tests.xml 2>&1 | tee evidence/baseline-tests.log
+      - name: Verify candidate metric values and RNG compatibility
+        run: |
+          set -o pipefail
+          .venv/bin/python -m pytest -q tests/trainer/ppo/test_bootstrap_metric_on_cpu.py tests/trainer/ppo/test_metric_utils_on_cpu.py --junitxml=evidence/tests.xml 2>&1 | tee evidence/tests.log
+      - name: Measure paired baseline and candidate latency
+        run: |
+          for repetition in 1 2 3; do
+            .venv/bin/python -m scripts.benchmark_bootstrap_metrics --output-dir "evidence/benchmark-$repetition"
+          done
+      - name: Upload raw timings, tests, and environment
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootstrap-metrics-torch-${{ matrix.torch }}-numpy-${{ matrix.numpy }}
+          path: evidence/
+          retention-days: 30
