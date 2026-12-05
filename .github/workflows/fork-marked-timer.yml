@@ -60,6 +60,30 @@ jobs:
           .venv/bin/ruff format --check verl/utils/profiler/nvtx_profile.py verl/utils/profiler/mstx_profile.py tests/utils/test_marked_timer_on_cpu.py
           .venv/bin/python tests/special_sanity/check_license.py --directories tests/utils/test_marked_timer_on_cpu.py
           git diff --exit-code
+      - name: Run upstream pre-commit checks
+        run: |
+          uv pip install pre-commit
+          source .venv/bin/activate
+          pre-commit install
+          candidate_sha=$(git rev-parse HEAD)
+          set +e
+          pre-commit run --all-files --show-diff-on-failure --color=never > "$RUNNER_TEMP/pre-commit-candidate.log" 2>&1
+          candidate_status=$?
+          set -e
+          cat "$RUNNER_TEMP/pre-commit-candidate.log"
+          git diff > "$RUNNER_TEMP/pre-commit-generated.diff"
+          if [ "$candidate_status" -ne 0 ]; then
+            git checkout --force "$BASELINE_SHA"
+            set +e
+            pre-commit run --all-files --show-diff-on-failure --color=never > "$RUNNER_TEMP/pre-commit-baseline.log" 2>&1
+            baseline_status=$?
+            set -e
+            cat "$RUNNER_TEMP/pre-commit-baseline.log"
+            printf 'candidate=%s\nbaseline=%s\n' "$candidate_status" "$baseline_status" > "$RUNNER_TEMP/pre-commit-status.txt"
+          fi
+          git checkout --force "$candidate_sha"
+          cp "$RUNNER_TEMP"/pre-commit-* validation/
+          exit "$candidate_status"
       - name: Save logs and resolved dependencies
         if: always()
         uses: actions/upload-artifact@v4
