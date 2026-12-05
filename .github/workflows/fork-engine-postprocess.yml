@@ -32,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 6232cec90851e53961e8b604e7ab772724b7758c
+          ref: 3e849f40841556ad00119bb5f373adaf9796c1dc
           fetch-depth: 2
       - uses: astral-sh/setup-uv@v6
         with:
