@@ -233,6 +233,27 @@ def test_empty_batch_partitions_match_legacy_behavior():
     _assert_same(tu.concat_nested_tensors(inputs), _legacy_concat(inputs))
 
 
+@pytest.mark.parametrize("ragged_idx", [1, 2])
+@pytest.mark.parametrize("empty_first", [True, False])
+def test_empty_partition_incompatible_fixed_shape_matches_legacy(ragged_idx, empty_first):
+    empty_shape = (0, 3) if ragged_idx == 1 else (3, 0)
+    regular_shape = (6, 4) if ragged_idx == 1 else (4, 6)
+    empty = torch.nested.nested_tensor_from_jagged(
+        torch.empty(empty_shape, dtype=torch.float32), torch.tensor([0]), jagged_dim=ragged_idx
+    )
+    regular = torch.nested.nested_tensor_from_jagged(
+        torch.arange(24, dtype=torch.float32).reshape(regular_shape),
+        torch.tensor([0, 2, 4, 6]),
+        jagged_dim=ragged_idx,
+    )
+    # Three rows across two inputs exercise packing, while the empty input's
+    # incompatible fixed dimension contributes no rows to legacy reconstruction.
+    inputs = [empty, regular] if empty_first else [regular, empty]
+    expected = _legacy_concat(inputs)
+    actual = tu.concat_nested_tensors(inputs)
+    _assert_same(actual, expected)
+
+
 def test_all_empty_batches_keep_legacy_rejection():
     inputs = [torch.nested.nested_tensor_from_jagged(torch.empty(0), torch.tensor([0]))]
     with pytest.raises(AssertionError, match="at least one tensor"):

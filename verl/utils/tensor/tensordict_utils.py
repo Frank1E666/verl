@@ -189,6 +189,7 @@ def _concat_cpu_jagged_tensors(tensors: list[torch.Tensor]) -> torch.Tensor | No
     dtype = first_values.dtype
     values_dim = first_values.dim()
     ragged_idx = tensors[0]._ragged_idx
+    fixed_shape = first_values.shape[: ragged_idx - 1] + first_values.shape[ragged_idx:]
     values = []
     offsets = []
     total_values = 0
@@ -201,6 +202,11 @@ def _concat_cpu_jagged_tensors(tensors: list[torch.Tensor]) -> torch.Tensor | No
         tensor_values = first_values if index == 0 else tensor.values()
         if tensor_values.device != device or tensor_values.dtype != dtype or tensor_values.dim() != values_dim:
             return None
+        if values_dim > 1:
+            values_shape = tensor_values.shape
+            if values_shape[: ragged_idx - 1] + values_shape[ragged_idx:] != fixed_shape:
+                # Row reconstruction ignores fixed dimensions of empty partitions.
+                return None
 
         tensor_offsets = tensor.offsets()
         # Contiguity alone does not guarantee that offsets cover the whole buffer.
