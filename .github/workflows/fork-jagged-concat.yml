@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: e9f1847d089058b10441e89b55ce07a5125f1460
+          ref: 990e951951d1fd1a74e962d2239103c5d0cad860
           fetch-depth: 2
       - uses: astral-sh/setup-uv@v6
         with:
@@ -37,13 +37,29 @@ jobs:
       - name: Install isolated CPU dependencies
         run: |
           git fetch --depth=1 origin acaee214fc1a9af4802718effb02e6995a30dfab
+          git fetch --depth=1 origin e9f1847d089058b10441e89b55ce07a5125f1460
           uv venv --python 3.12
-          uv pip install 'torch==${{ matrix.torch }}' --index-url https://download.pytorch.org/whl/cpu
+          uv --no-config pip install 'torch==${{ matrix.torch }}' --index-url https://download.pytorch.org/whl/cpu
           printf 'torch==%s+cpu\n' '${{ matrix.torch }}' > "$RUNNER_TEMP/torch-constraint.txt"
-          uv pip install --constraint "$RUNNER_TEMP/torch-constraint.txt" 'tensordict==0.14.3' 'ray==2.49.2' 'transformers==4.57.1' hydra-core codetiming orjson nvtx pytest pre-commit 'ruff==0.12.2'
+          uv --no-config pip install --constraint "$RUNNER_TEMP/torch-constraint.txt" 'tensordict==0.14.3' 'ray==2.49.2' 'transformers==4.57.1' hydra-core codetiming orjson nvtx pytest pre-commit 'ruff==0.12.2'
+          .venv/bin/python -c 'import torch; assert torch.__version__ == "${{ matrix.torch }}+cpu", torch.__version__'
           mkdir -p evidence
           uv pip freeze > evidence/environment.txt
           git rev-parse HEAD > evidence/candidate-sha.txt
+      - name: Reproduce reviewed empty-partition regression on current PR head
+        run: |
+          set -o pipefail
+          trap 'git restore --source=HEAD verl/utils/tensor/tensordict_utils.py' EXIT
+          git show e9f1847d089058b10441e89b55ce07a5125f1460:verl/utils/tensor/tensordict_utils.py > verl/utils/tensor/tensordict_utils.py
+          set +e
+          .venv/bin/python -m pytest -q tests/utils/test_concat_nested_tensors_on_cpu.py -k test_empty_partition_incompatible_fixed_shape_matches_legacy --junitxml=evidence/pr-head-regression.xml 2>&1 | tee evidence/pr-head-regression.log
+          test_status=${PIPESTATUS[0]}
+          set -e
+          if [ "$test_status" -ne 1 ]; then
+            echo "Expected assertion failures reproducing the reviewed regression, got exit $test_status"
+            exit 1
+          fi
+          .venv/bin/python -c 'import xml.etree.ElementTree as E; s=E.parse("evidence/pr-head-regression.xml").getroot().find("testsuite"); assert s is not None; assert (s.get("tests"), s.get("failures"), s.get("errors")) == ("4", "4", "0"), s.attrib'
       - name: Verify behavior tests on unchanged upstream implementation
         run: |
           set -o pipefail
