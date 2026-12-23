@@ -14,6 +14,7 @@
 
 """CPU-only unit tests for V1 ``separate_async`` trainer and standalone rollouter idle-ratio metrics."""
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 
@@ -25,6 +26,7 @@ import verl.trainer.ppo.v1.trainer_base as trainer_base_module
 import verl.trainer.ppo.v1.trainer_separate_async as trainer_module
 from verl.trainer.config import HybridRolloutSwitchConfig
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
+from verl.workers.rollout.llm_server import LLMServerManager
 from verl.workers.rollout.router import GlobalRequestLoadBalancer
 
 
@@ -39,56 +41,24 @@ class _FakeClock:
         self.now += seconds
 
 
-@ray.remote
-class _NoIdleStatsPluginBalancer:
-    """Minimal plugin load balancer without reset_idle_stats / consume_idle_stats."""
-
-    def __init__(self, servers: dict[str, Any]):
-        self._servers = dict(servers)
-        self._inflight = {sid: 0 for sid in servers}
-
-    def require_acquire_fields(self) -> list[str]:
-        return []
-
-    def require_release_fields(self) -> list[str]:
-        return []
-
-    def acquire_server(self, request_id: str) -> tuple[str, Any]:
-        del request_id
-        sid = next(iter(self._inflight))
-        self._inflight[sid] += 1
-        return sid, self._servers[sid]
-
-    def release_server(self, server_id: str, request_id: str | None = None) -> None:
-        del request_id
-        if self._inflight.get(server_id, 0) > 0:
-            self._inflight[server_id] -= 1
-
-    def add_servers(self, servers: dict[str, Any]) -> None:
-        for sid, handle in servers.items():
-            self._servers[sid] = handle
-            self._inflight[sid] = 0
-
-    def remove_servers(self, server_ids: list[str]) -> None:
-        for sid in server_ids:
-            self._inflight.pop(sid, None)
-            self._servers.pop(sid, None)
-
-    def get_all_servers(self) -> list[str]:
-        return list(self._inflight.keys())
-
-    def get_status(self) -> dict:
-        return {
-            "servers": dict(self._inflight),
-            "total_inflight": sum(self._inflight.values()),
-            "active_servers": len(self._inflight),
-        }
-
-    def clear_sticky_cache(self) -> dict:
-        return {"cleared_entries": 0, "server_loads": dict(self._inflight)}
-
-    def get_total_inflight(self) -> int:
-        return sum(self._inflight.values())
+def _local_manager(monkeypatch, load_balancer, standalone_ids, hybrid_ids=()):
+    """Run real manager coroutines in process so the trainer and the balancer share one clock."""
+    manager = object.__new__(LLMServerManager)
+    manager.global_load_balancer = load_balancer
+    manager._pool_lock = asyncio.Lock()
+    manager._pools = {
+        manager.STANDALONE_POOL: SimpleNamespace(server_addresses=list(standalone_ids)),
+        manager.HYBRID_POOL: SimpleNamespace(
+            server_addresses=list(hybrid_ids), server_handles=[None] * len(hybrid_ids), replicas=[]
+        ),
+    }
+    monkeypatch.setattr(trainer_module, "ray", SimpleNamespace(get=asyncio.run))
+    return SimpleNamespace(
+        reset_standalone_idle_stats=SimpleNamespace(remote=manager.reset_standalone_idle_stats),
+        consume_standalone_idle_ratio=SimpleNamespace(remote=manager.consume_standalone_idle_ratio),
+        enable_pool=SimpleNamespace(remote=manager.enable_pool),
+        disable_pool=SimpleNamespace(remote=manager.disable_pool),
+    )
 
 
 @pytest.fixture(scope="module")
@@ -102,13 +72,10 @@ def _make_trainer(
     clock: _FakeClock,
     *,
     enable_switch: bool,
-    load_balancer: Any,
-    standalone_ids: list[str],
-    hybrid_ids: list[str] | None = None,
+    manager: Any,
     parameter_sync_step: int = 2,
     train_batch_size: int = 32,
 ) -> PPOTrainerSeparateAsync:
-    hybrid_ids = hybrid_ids or []
     trainer = object.__new__(PPOTrainerSeparateAsync)
     trainer.config = OmegaConf.create(
         {
@@ -136,19 +103,10 @@ def _make_trainer(
     trainer._get_sampleable_count = lambda _step: 0
     trainer._wait_for_sampleable = lambda _step, _target: (clock.advance(4.0) or {})
 
-    trainer.standalone_server_manager = SimpleNamespace(
-        global_load_balancer=load_balancer,
-        server_addresses=list(standalone_ids),
-    )
-    trainer.llm_server_manager = SimpleNamespace(
-        server_addresses=list(hybrid_ids),
-        server_handles=[None for _ in hybrid_ids],
-    )
+    trainer.llm_server_manager = manager
     trainer.checkpoint_manager = SimpleNamespace(
         update_weights=lambda _step: {},
         resume_generation_replicas=lambda: None,
-        abort_replicas=lambda reject_request=False: None,
-        sleep_replicas=lambda: None,
     )
     trainer.standalone_checkpoint_manager = SimpleNamespace(
         update_weights=lambda _step: (clock.advance(1.0) or {}),
@@ -160,10 +118,6 @@ def _make_trainer(
     )
     if enable_switch:
         trainer._init_hybrid_rollout_state()
-        if not hasattr(load_balancer.add_servers, "remote"):
-            trainer.add_replicas_to_balancer = lambda: load_balancer.add_servers({hid: None for hid in hybrid_ids})
-            trainer.remove_replicas_from_balancer = lambda: load_balancer.remove_servers(list(hybrid_ids))
-            trainer.clear_sticky_cache = load_balancer.clear_sticky_cache
     return trainer
 
 
@@ -247,9 +201,10 @@ class TestLoadBalancerIdleAccounting:
 class TestSeparateAsyncIdleMetrics:
     def test_default_no_switch_reports_both_ratios_and_excludes_interstep_gap(self, monkeypatch):
         clock = _FakeClock()
-        monkeypatch.setattr(trainer_module.time, "perf_counter", clock)
+        monkeypatch.setattr(trainer_module, "time", SimpleNamespace(perf_counter=clock))
         lb = GlobalRequestLoadBalancer(servers={"s0": None, "s1": None}, clock=clock)
-        trainer = _make_trainer(clock, enable_switch=False, load_balancer=lb, standalone_ids=["s0", "s1"])
+        manager = _local_manager(monkeypatch, lb, ["s0", "s1"])
+        trainer = _make_trainer(clock, enable_switch=False, manager=manager)
 
         # Pre-step warmup / validation gap (both standalone servers idle for 50s): must be discarded by on_step_begin.
         clock.advance(50.0)
@@ -287,19 +242,11 @@ class TestSeparateAsyncIdleMetrics:
 
     def test_switch_enabled_excludes_hybrid_rollout_mode_from_both_ratios(self, monkeypatch):
         clock = _FakeClock()
-        monkeypatch.setattr(trainer_module.time, "perf_counter", clock)
+        monkeypatch.setattr(trainer_module, "time", SimpleNamespace(perf_counter=clock))
         lb = GlobalRequestLoadBalancer(servers={"s0": None}, clock=clock)
         lb.add_servers({"h0": None})
-        trainer = _make_trainer(
-            clock,
-            enable_switch=True,
-            load_balancer=lb,
-            standalone_ids=["s0"],
-            hybrid_ids=["h0"],
-        )
-        trainer.add_replicas_to_balancer = lambda: lb.add_servers({"h0": None})
-        trainer.remove_replicas_from_balancer = lambda: lb.remove_servers(["h0"])
-        trainer.clear_sticky_cache = lb.clear_sticky_cache
+        manager = _local_manager(monkeypatch, lb, ["s0"], ["h0"])
+        trainer = _make_trainer(clock, enable_switch=True, manager=manager)
 
         # Keep standalone s0 busy throughout the step while hybrid h0 sits idle during switch_wait (4s).
         lb._request_id_to_server["s0-req"] = "s0"
@@ -309,6 +256,7 @@ class TestSeparateAsyncIdleMetrics:
         # _wait_for_sampleable advances clock by 4.0s while in ROLLOUT mode, then switches to TRAINER mode.
         trainer._wait_for_sampleable_and_switch()
         assert trainer.current_mode == HybridEngineMode.TRAINER
+        assert set(lb.get_all_servers()) == {"s0"}
 
         # Defensive check: if sample hooks ever ran in ROLLOUT mode they would not add trainer idle;
         # here in TRAINER mode, mini-batch sample wait is 2.0s and actor update is 3.0s; update_weights adds 1.0s.
@@ -318,6 +266,7 @@ class TestSeparateAsyncIdleMetrics:
         clock.advance(3.0)
 
         trainer.on_step_end()
+        assert set(lb.get_all_servers()) == {"s0", "h0"}
 
         # Total step = 4s (switch_wait) + 2s (sample) + 3s (train) + 1s (update_weights) = 10s.
         # Trainer idle only counts the 2s in TRAINER mode -> 2 / 10 = 0.20 (NOT 6 / 10 = 0.60).
@@ -326,29 +275,35 @@ class TestSeparateAsyncIdleMetrics:
         assert trainer._pending_sync_metrics["separate_async/rollouter/idle_ratio"] == pytest.approx(0.0)
 
     def test_ray_actor_wiring_and_plugin_balancer_fallback(self, ray_session, monkeypatch):
-        import time as real_time
+        # Keep this subclass local so Ray serializes it by value. Only the GPU pool setup is stubbed.
+        @ray.remote(num_cpus=0)
+        class _IdleManager(LLMServerManager):
+            def __init__(self, plugin=False):
+                servers = {"s0": None, "s1": None}
+                self._pools = {self.STANDALONE_POOL: SimpleNamespace(server_addresses=list(servers))}
+                self.global_load_balancer = (
+                    SimpleNamespace(require_release_fields=lambda: []) if plugin else GlobalRequestLoadBalancer(servers)
+                )
+                self._release_takes_request_id = "request_id" in self.global_load_balancer.require_release_fields()
 
         clock = _FakeClock()
-        monkeypatch.setattr(trainer_module.time, "perf_counter", clock)
+        monkeypatch.setattr(trainer_module, "time", SimpleNamespace(perf_counter=clock))
 
-        # 1. Real Ray GlobalRequestLoadBalancer actor reports rollouter idle ratio over RPC.
-        ray_lb = ray.remote(GlobalRequestLoadBalancer).remote(servers={"s0": None, "s1": None})
-        trainer_default = _make_trainer(clock, enable_switch=False, load_balancer=ray_lb, standalone_ids=["s0", "s1"])
+        manager = _IdleManager.remote()
+        trainer_default = _make_trainer(clock, enable_switch=False, manager=manager)
         # Acquire before resetting the step window so 1 of 2 standalone servers stays busy across
         # the entire [on_step_begin, on_step_end] span regardless of Ray RPC scheduling jitter.
-        sid, _ = ray.get(ray_lb.acquire_server.remote("req-1"))
+        sid, _ = ray.get(manager.acquire_server.remote("req-1"))
         trainer_default.on_step_begin()
-        real_time.sleep(0.05)
         clock.advance(4.0)
         trainer_default.on_step_end()
-        ray.get(ray_lb.release_server.remote(sid))
+        ray.get(manager.release_server.remote(sid))
 
         assert trainer_default._pending_sync_metrics["separate_async/trainer/idle_ratio"] == pytest.approx(0.0)
         assert trainer_default._pending_sync_metrics["separate_async/rollouter/idle_ratio"] == pytest.approx(0.5)
 
-        # 2. Custom Ray plugin load balancer without idle methods omits rollouter/idle_ratio cleanly.
-        plugin_lb = _NoIdleStatsPluginBalancer.remote(servers={"s0": None})
-        trainer_plugin = _make_trainer(clock, enable_switch=False, load_balancer=plugin_lb, standalone_ids=["s0"])
+        # A plugin without idle-stat methods must not suppress trainer metrics or report a fake zero.
+        trainer_plugin = _make_trainer(clock, enable_switch=False, manager=_IdleManager.remote(plugin=True))
         trainer_plugin.on_step_begin()
         trainer_plugin.on_sample_begin()
         clock.advance(1.0)
@@ -361,9 +316,10 @@ class TestSeparateAsyncIdleMetrics:
 
     def test_rollout_mode_sample_guard_and_zero_duration_clamp(self, monkeypatch):
         clock = _FakeClock()
-        monkeypatch.setattr(trainer_module.time, "perf_counter", clock)
+        monkeypatch.setattr(trainer_module, "time", SimpleNamespace(perf_counter=clock))
         lb = GlobalRequestLoadBalancer(servers={"s0": None}, clock=clock)
-        trainer = _make_trainer(clock, enable_switch=True, load_balancer=lb, standalone_ids=["s0"])
+        manager = _local_manager(monkeypatch, lb, ["s0"])
+        trainer = _make_trainer(clock, enable_switch=True, manager=manager)
         trainer._get_sampleable_count = lambda _step: 0
 
         trainer.on_step_begin()
@@ -375,7 +331,7 @@ class TestSeparateAsyncIdleMetrics:
         assert trainer._step_sample_wait_seconds == 0.0
 
         # Zero-duration step clamps cleanly without ZeroDivisionError.
-        zero_trainer = _make_trainer(clock, enable_switch=False, load_balancer=lb, standalone_ids=["s0"])
+        zero_trainer = _make_trainer(clock, enable_switch=False, manager=manager)
         zero_trainer.standalone_checkpoint_manager = SimpleNamespace(update_weights=lambda _step: {})
         zero_trainer.on_step_begin()
         zero_trainer.on_step_end()
@@ -384,9 +340,10 @@ class TestSeparateAsyncIdleMetrics:
 
     def test_custom_dataloader_prepare_step_wait_counts_only_in_trainer_mode(self, monkeypatch):
         clock = _FakeClock()
-        monkeypatch.setattr(trainer_module.time, "perf_counter", clock)
-        monkeypatch.setattr(trainer_base_module.ray, "get", lambda val: val)
+        monkeypatch.setattr(trainer_module, "time", SimpleNamespace(perf_counter=clock))
+        monkeypatch.setattr(trainer_base_module, "ray", SimpleNamespace(get=lambda val: val))
         lb = GlobalRequestLoadBalancer(servers={"s0": None}, clock=clock)
+        manager = _local_manager(monkeypatch, lb, ["s0"])
 
         def _attach_custom_dataloader(trainer: PPOTrainerSeparateAsync, preflight_wait_s: float) -> None:
             trainer.trainer_mode = "separate_async"
@@ -398,7 +355,7 @@ class TestSeparateAsyncIdleMetrics:
             )
 
         # 1. Default no-switch (TRAINER mode): 9s preflight wait + 2s compute + 1s update_weights = 12s -> 0.75.
-        trainer_no_switch = _make_trainer(clock, enable_switch=False, load_balancer=lb, standalone_ids=["s0"])
+        trainer_no_switch = _make_trainer(clock, enable_switch=False, manager=manager)
         _attach_custom_dataloader(trainer_no_switch, preflight_wait_s=9.0)
         trainer_no_switch.on_step_begin()
         assert trainer_no_switch.prepare_step() == {"custom_dl_preflight": 1.0}
@@ -410,7 +367,7 @@ class TestSeparateAsyncIdleMetrics:
 
         # 2. Switch enabled, reclaimed early in on_step_begin (TRAINER mode during prepare_step):
         # 6s preflight wait + 3s compute + 1s update_weights = 10s -> 0.60, without polluting _step_sample_wait_seconds.
-        trainer_reclaimed = _make_trainer(clock, enable_switch=True, load_balancer=lb, standalone_ids=["s0"])
+        trainer_reclaimed = _make_trainer(clock, enable_switch=True, manager=manager)
         trainer_reclaimed._get_sampleable_count = lambda _step: 16
         _attach_custom_dataloader(trainer_reclaimed, preflight_wait_s=6.0)
         trainer_reclaimed.on_step_begin()
@@ -423,7 +380,7 @@ class TestSeparateAsyncIdleMetrics:
 
         # 3. Switch enabled, still lent in ROLLOUT mode during prepare_step:
         # 6s preflight wait + 4s switch_wait (both in ROLLOUT mode) + 1s compute + 1s update_weights = 12s -> 0.0.
-        trainer_lent = _make_trainer(clock, enable_switch=True, load_balancer=lb, standalone_ids=["s0"])
+        trainer_lent = _make_trainer(clock, enable_switch=True, manager=manager)
         _attach_custom_dataloader(trainer_lent, preflight_wait_s=6.0)
         trainer_lent.on_step_begin()
         assert trainer_lent.current_mode == HybridEngineMode.ROLLOUT
