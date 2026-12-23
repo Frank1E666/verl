@@ -1,0 +1,129 @@
+name: Fork separate_async idle metrics validation
+
+on:
+  push:
+    branches: [ci/idle-metrics-main-dec23]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cpu-regression:
+    if: github.repository == 'Frank1E666/verl'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VERL_USE_EXTERNAL_PLUGINS: none
+      OLD_PR_SHA: 6ba4e1b1ff9d119f050c202bc8407565bff87001
+      OLD_BASE_SHA: acaee214fc1a9af4802718effb02e6995a30dfab
+      BASELINE_SHA: fd999d4aafc296496da94e455056410764669607
+      CANDIDATE_SHA: 15bb46758d98977ead1aff5a167a2c48947aaeab
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 15bb46758d98977ead1aff5a167a2c48947aaeab
+          fetch-depth: 3
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - name: Install isolated CPU test environment
+        id: prepare
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD^1)" = "$OLD_PR_SHA"
+          test "$(git rev-parse HEAD^2)" = "$BASELINE_SHA"
+          git fetch --depth=1 origin "$OLD_BASE_SHA"
+          uv venv --python 3.12
+          uv pip install 'torch==2.13.0' --index-url https://download.pytorch.org/whl/cpu
+          printf 'torch==2.13.0+cpu\n' > "$RUNNER_TEMP/torch-constraint.txt"
+          uv pip install --constraint "$RUNNER_TEMP/torch-constraint.txt" \
+            'tensordict==0.14.3' 'ray[default]>=2.49.2' 'transformers>=4.57.1' \
+            'TransferQueue>=0.1.12' torchdata cachetools pyyaml datasets accelerate peft \
+            pillow aiohttp fastapi uvicorn pandas pydantic regex requests qwen_vl_utils tensorboard wandb \
+            pyzmq msgspec dill packaging einops pylatexenc mathruler \
+            hydra-core codetiming orjson nvtx pytest pytest-asyncio pre-commit 'ruff==0.12.2'
+          mkdir -p validation
+          uv pip freeze > validation/environment.txt
+          git rev-parse HEAD > validation/candidate-sha.txt
+      - name: Confirm new tests fail on unchanged upstream code
+        run: |
+          git show "$BASELINE_SHA:verl/workers/rollout/llm_server.py" > verl/workers/rollout/llm_server.py
+          git show "$BASELINE_SHA:verl/workers/rollout/router.py" > verl/workers/rollout/router.py
+          git show "$BASELINE_SHA:verl/trainer/ppo/v1/trainer_separate_async.py" > verl/trainer/ppo/v1/trainer_separate_async.py
+          set +e
+          PYTHONPATH=. .venv/bin/python -m pytest -q tests/trainer/ppo/v1/test_separate_async_idle_metrics_on_cpu.py --junitxml=validation/baseline.xml > validation/baseline.log 2>&1
+          status=$?
+          set -e
+          cat validation/baseline.log
+          test "$status" -eq 1
+          .venv/bin/python - <<'PY'
+          import xml.etree.ElementTree as ET
+          suites = list(ET.parse('validation/baseline.xml').getroot().iter('testsuite'))
+          errors = sum(int(s.get('errors', 0)) for s in suites)
+          failures = sum(int(s.get('failures', 0)) for s in suites)
+          assert errors == 0, f'Baseline must fail assertions/methods, not collection/imports (errors={errors})'
+          assert failures >= 7, f'Expected >=7 test failures on unchanged upstream code, got {failures}'
+          PY
+      - name: Reproduce the lost rollouter metric using the auto-merged trainer
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          git restore --source=HEAD verl/workers/rollout/llm_server.py verl/workers/rollout/router.py
+          trainer=verl/trainer/ppo/v1/trainer_separate_async.py
+          for ref in "$OLD_PR_SHA" "$OLD_BASE_SHA" "$BASELINE_SHA"; do
+            git show "$ref:$trainer" > "$RUNNER_TEMP/$ref.py"
+          done
+          git merge-file -p "$RUNNER_TEMP/$OLD_PR_SHA.py" "$RUNNER_TEMP/$OLD_BASE_SHA.py" "$RUNNER_TEMP/$BASELINE_SHA.py" > "$trainer"
+          git hash-object "$trainer" | tee validation/auto-trainer-blob.txt
+          test "$(git hash-object "$trainer")" = 506131301b1ab9a43fc93d69abf383606e3fc155
+          set +e
+          PYTHONPATH=. .venv/bin/python -m pytest -q tests/trainer/ppo/v1/test_separate_async_idle_metrics_on_cpu.py -k default_no_switch --junitxml=validation/auto.xml > validation/auto.log 2>&1
+          status=$?
+          set -e
+          cat validation/auto.log
+          test "$status" -eq 1
+          grep -F "KeyError: 'separate_async/rollouter/idle_ratio'" validation/auto.log
+      - name: Verify candidate and adjacent V1 separate_async & router suites
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          git restore --source=HEAD verl/workers/rollout/llm_server.py verl/workers/rollout/router.py verl/trainer/ppo/v1/trainer_separate_async.py
+          PYTHONPATH=. .venv/bin/python -m pytest -q \
+            tests/trainer/ppo/v1/test_separate_async_idle_metrics_on_cpu.py \
+            tests/trainer/ppo/v1/test_separate_async_step_switch_on_cpu.py \
+            tests/workers/rollout/test_llm_server_manager_actor_on_cpu.py \
+            tests/workers/rollout/test_router_on_cpu.py \
+            --junitxml=validation/candidate.xml 2>&1 | tee validation/candidate.log
+      - name: Check changed files formatting, lint, license, and docs
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          .venv/bin/ruff check verl/trainer/ppo/v1/trainer_separate_async.py verl/workers/rollout/llm_server.py verl/workers/rollout/router.py tests/trainer/ppo/v1/test_separate_async_idle_metrics_on_cpu.py tests/trainer/ppo/v1/test_separate_async_step_switch_on_cpu.py
+          .venv/bin/ruff format --check verl/trainer/ppo/v1/trainer_separate_async.py verl/workers/rollout/llm_server.py verl/workers/rollout/router.py tests/trainer/ppo/v1/test_separate_async_idle_metrics_on_cpu.py tests/trainer/ppo/v1/test_separate_async_step_switch_on_cpu.py
+          .venv/bin/python tests/special_sanity/check_license.py --directories tests/trainer/ppo/v1/test_separate_async_idle_metrics_on_cpu.py
+          .venv/bin/python tests/special_sanity/check_docs_time_info.py
+          git diff --exit-code
+      - name: Run full upstream pre-commit suite
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          source .venv/bin/activate
+          pre-commit install
+          set +e
+          pre-commit run --all-files --show-diff-on-failure --color=never > "$RUNNER_TEMP/pre-commit-candidate.log" 2>&1
+          candidate_status=$?
+          set -e
+          cat "$RUNNER_TEMP/pre-commit-candidate.log"
+          git diff > "$RUNNER_TEMP/pre-commit-generated.diff"
+          cp "$RUNNER_TEMP"/pre-commit-* validation/
+          test "$candidate_status" -eq 0
+          git diff --exit-code
+      - name: Upload validation logs and environment
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: separate-async-idle-cpu-evidence
+          path: validation/
+          retention-days: 30
